@@ -1,0 +1,37 @@
+# Python caches and test tooling
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Virtual environments and local configuration
+.venv/
+venv/
+env/
+ENV/
+.env
+.env.*
+!.env.example
+
+# Generated models and experiment outputs
+trained_models/
+*.pt
+*.pth
+*.ckpt
+benchmark_results/
+experiments/results/
+data/trajectories/
+data/trajectories_*/
+
+# Test-only MILP instances generated at runtime
+/data/instances/plugin_test/
+/data/instances/setcover_test/
+
+*.log
+
+# IDE and operating-system files
+.vscode/
+.idea/
+.DS_Store

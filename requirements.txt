@@ -1,0 +1,16 @@
+# Joint Node-Branch TD-JEPA for MILP B&B
+# Core
+torch>=2.0.0
+numpy>=1.24.0
+scipy>=1.10.0
+
+# MILP Solver
+pyscipopt>=4.0.0
+ecole>=0.8.0
+
+# Data & Utilities
+tqdm>=4.65.0
+gzip-reader>=0.2.0
+
+# Optional: for Set Transformer / advanced architectures
+# einops>=0.6.0
