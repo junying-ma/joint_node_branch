@@ -1,4 +1,5 @@
 from scripts.benchmark_clean import (
+    paired_gap_ratio_ci,
     paired_outcome,
     paired_time_ratio_ci,
     pair_run_order,
@@ -36,6 +37,26 @@ def test_paired_time_ratio_ci_reports_speedup():
     ]
 
     result = paired_time_ratio_ci(
+        default, learned, n_resamples=100, seed=0)
+
+    assert result['n_pairs'] == 2
+    assert result['geometric_mean_ratio'] == 0.5
+    assert result['ci95'] == [0.5, 0.5]
+
+
+def test_paired_gap_ratio_ci_uses_joint_timeouts():
+    default = [
+        {'solved': False, 'gap': 0.2},
+        {'solved': False, 'gap': 0.4},
+        {'solved': True, 'gap': 0.0},
+    ]
+    learned = [
+        {'solved': False, 'gap': 0.1},
+        {'solved': False, 'gap': 0.2},
+        {'solved': True, 'gap': 0.0},
+    ]
+
+    result = paired_gap_ratio_ci(
         default, learned, n_resamples=100, seed=0)
 
     assert result['n_pairs'] == 2

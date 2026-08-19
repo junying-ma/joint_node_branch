@@ -39,7 +39,8 @@ class LearnedBranchingRule(scip.Branchrule):
                  device='cpu',
                  static_embeddings=None,
                  confidence_threshold=0.0,
-                 margin_threshold=0.0):
+                 margin_threshold=0.0,
+                 skip_rate=0):
         """
         Parameters
         ----------
@@ -59,9 +60,12 @@ class LearnedBranchingRule(scip.Branchrule):
         self._precomputed_static = static_embeddings
         self.confidence_threshold = confidence_threshold
         self.margin_threshold = margin_threshold
+        self.skip_rate = skip_rate
+        self._call_counter = 0
         self.model_calls = 0
         self.trivial_calls = 0
         self.fallback_calls = 0
+        self.skipped_calls = 0
         self.confidence_sum = 0.0
 
         # Set all models to eval mode
@@ -75,9 +79,11 @@ class LearnedBranchingRule(scip.Branchrule):
         """Called at B&B start."""
         self.state_buffer = {}
         self.khalil_root_buffer = {}
+        self._call_counter = 0
         self.model_calls = 0
         self.trivial_calls = 0
         self.fallback_calls = 0
+        self.skipped_calls = 0
         self.confidence_sum = 0.0
 
     def branchexeclp(self, allowaddcons):
@@ -109,6 +115,12 @@ class LearnedBranchingRule(scip.Branchrule):
             self.trivial_calls += 1
             self.model.branchVar(cands[0])
             return {"result": scip.SCIP_RESULT.BRANCHED}
+
+        self._call_counter += 1
+        if (self.skip_rate > 0 and
+                self._call_counter % self.skip_rate != 0):
+            self.skipped_calls += 1
+            return {"result": scip.SCIP_RESULT.DIDNOTRUN}
 
         # ── Step 2: Extract branch state S^B ──
         try:

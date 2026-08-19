@@ -37,22 +37,37 @@ def _flatten_nodes(nodes):
     return nodes
 
 
+def _frontier_relative(values):
+    """Map a frontier score to [0, 1] while preserving candidate order."""
+    values = np.asarray(values, dtype=np.float64)
+    if values.size == 0:
+        return values
+    minimum = float(values.min())
+    spread = float(values.max() - minimum)
+    if spread <= 1e-12:
+        return np.zeros_like(values)
+    return (values - minimum) / spread
+
+
 def node_features(model, nodes):
     nodes = _flatten_nodes(nodes)
     dual = finite_bound(model.getDualbound())
     primal = finite_bound(model.getPrimalbound())
     raw_bounds = [finite_bound(node.getLowerbound(), dual) for node in nodes]
-    scale = max([1.0, abs(dual), abs(primal)] +
-                [abs(value) for value in raw_bounds])
+    raw_estimates = [finite_bound(node.getEstimate(), bound)
+                     for node, bound in zip(nodes, raw_bounds)]
+    relative_bounds = _frontier_relative(raw_bounds)
+    relative_estimates = _frontier_relative(raw_estimates)
 
     rows = []
-    for node, bound in zip(nodes, raw_bounds):
+    for node, bound, estimate in zip(
+            nodes, relative_bounds, relative_estimates):
         parent = node.getParent()
         rows.append([
             _node_id(node.getNumber()),
             math.log1p(max(0.0, float(node.getDepth()))),
-            bound / scale,
-            bound / scale,
+            bound,
+            estimate,
             _node_id(parent.getNumber()) if parent is not None else 0.0,
         ])
     return np.asarray(rows, dtype=np.float32).reshape(-1, 5)
@@ -121,7 +136,10 @@ def lp_features(model):
     incumbent = finite_bound(model.getPrimalbound())
     node = model.getCurrentNode()
     node_bound = finite_bound(node.getLowerbound()) if node is not None else 0.0
-    scale = max(1.0, abs(lp_obj), abs(incumbent), abs(node_bound))
+    node_estimate = (finite_bound(node.getEstimate(), node_bound)
+                     if node is not None else 0.0)
+    scale = max(1.0, abs(lp_obj), abs(incumbent), abs(node_bound),
+                abs(node_estimate))
     node_depth = node.getDepth() if node is not None else 0
     return (
         np.asarray([
@@ -133,6 +151,6 @@ def lp_features(model):
         np.asarray([
             math.log1p(max(0.0, float(node_depth))),
             node_bound / scale,
-            node_bound / scale,
+            node_estimate / scale,
         ], dtype=np.float32),
     )

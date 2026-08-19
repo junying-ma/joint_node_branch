@@ -349,6 +349,9 @@ def main():
     parser.add_argument('--output', type=str, required=True)
     parser.add_argument('--max-transitions', type=int, default=None)
     parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--selection-target', default='joint',
+                        choices=['joint', 'node', 'branch'],
+                        help='Validation metric used to select the checkpoint')
     args = parser.parse_args()
 
     device = args.device if torch.cuda.is_available() else 'cpu'
@@ -408,7 +411,12 @@ def main():
                 models, evaluation_loader, device)
             history['node_acc1'].append(na1)
             history['branch_acc1'].append(ba1)
-            selection_score = na1 + ba1
+            if args.selection_target == 'node':
+                selection_score = na1
+            elif args.selection_target == 'branch':
+                selection_score = ba1
+            else:
+                selection_score = na1 + ba1
             if selection_score > best_score:
                 best_score = selection_score
                 best_epoch = epoch
@@ -451,7 +459,7 @@ def main():
             len(validation_dataset) if validation_dataset is not None else 0),
         'accuracy_split': evaluation_name,
         'selected_epoch': best_epoch if best_state is not None else args.epochs,
-        'selection_metric': 'node_acc1_plus_branch_acc1',
+        'selection_metric': args.selection_target,
         'selected_metrics': best_metrics,
     }, args.output)
 

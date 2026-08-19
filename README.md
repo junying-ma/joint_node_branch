@@ -32,9 +32,10 @@ at runtime, so they are intentionally ignored:
 Trajectory datasets, model checkpoints, benchmark outputs, Python caches, and
 other generated files are also ignored. In particular, generated trajectories
 belong under `data/trajectories*/`, checkpoints under `trained_models/`, and
-benchmark outputs under `benchmark_results/`. The audited Set Cover checkpoint
-and its validation/final result JSON files are explicitly tracked as release
-artifacts even though their parent directories remain ignored.
+benchmark outputs under `benchmark_results/`. The selected Set Cover and
+Independent Set checkpoints and the audited validation/final JSON files are
+explicitly tracked as release artifacts even though their parent directories
+remain ignored.
 
 ## Tests
 
@@ -121,15 +122,16 @@ python scripts/train_joint_il_tdjepa.py \
 
 ## Evaluation
 
-Run a benchmark on a selected problem and split. Omit `--model` for the
-default SCIP baseline; provide it to evaluate a learned checkpoint.
+Run a benchmark on a selected problem and split. Omit `--model` for a native
+SCIP candidate; provide it to evaluate a learned checkpoint. The script always
+executes paired default/candidate solves.
 
 ```bash
 python scripts/benchmark_clean.py \
-  --problem setcover \
+  --problem facilities \
   --split valid \
-  --device cpu \
-  --output benchmark_results/setcover_valid.json
+  --candidate-node-selection bfs \
+  --output benchmark_results/facilities_valid.json
 ```
 
 The audited Set Cover configuration uses branch-only inference, alternates the
@@ -149,12 +151,14 @@ python scripts/benchmark_clean.py \
   --branch-confidence-threshold 0.08 \
   --run-order alternate \
   --device cuda:0 \
-  --output benchmark_results/final_holdout_v2_setcover_direct_conf008_10x2.json
+  --output benchmark_results/final_v3_setcover_branch_conf008_offset10_10x2.json
 ```
 
-This evaluates the ten test instances after the offset, for 20 paired
-comparisons. See [`RESULTS.md`](RESULTS.md) for the audited protocol,
-results, limitations, and the validation-only threshold selection.
+The Independent Set release uses
+`trained_models/indset/joint_strong_v3_nocuts_cuda.pt` with
+`--learned-component branch`; Facilities uses `--candidate-node-selection bfs`
+without a model. See [`RESULTS.md`](RESULTS.md) for all frozen configurations,
+paired confidence intervals, raw output paths, and limitations.
 
 All commands should be run from the repository root so that the `src` and
 `scripts` packages resolve correctly.

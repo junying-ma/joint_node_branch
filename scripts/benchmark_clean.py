@@ -210,7 +210,9 @@ def warmup_models(model_dict, device):
 def solve_one(inst, model_dict=None, time_limit=None, device='cpu', seed=42,
               skip_rate=0, max_candidates=200,
               learned_component='joint', branch_confidence_threshold=0.0,
-              branch_margin_threshold=0.0, baseline_branching='default'):
+              branch_margin_threshold=0.0, branch_skip_rate=0,
+              baseline_branching='default', node_selection='default',
+              solver_label=None):
     """Solve one instance, return detailed metrics."""
     wall_start = time.time()
     static_emb = None
@@ -234,6 +236,10 @@ def solve_one(inst, model_dict=None, time_limit=None, device='cpu', seed=42,
     m.setBoolParam('randomization/permutevars', True)
     m.setIntParam('randomization/permutationseed', seed)
 
+    if node_selection != 'default':
+        m.setIntParam(
+            f'nodeselection/{node_selection}/stdpriority', 9999999)
+
     if model_dict is None and baseline_branching != 'default':
         m.setIntParam(
             f'branching/{baseline_branching}/priority', 9999999)
@@ -251,7 +257,8 @@ def solve_one(inst, model_dict=None, time_limit=None, device='cpu', seed=42,
                 model_dict=model_dict, device=device,
                 static_embeddings=static_emb,
                 confidence_threshold=branch_confidence_threshold,
-                margin_threshold=branch_margin_threshold)
+                margin_threshold=branch_margin_threshold,
+                skip_rate=branch_skip_rate)
             m.includeBranchrule(
                 branch_timer, 't_br', 'timed', 9999999, -1, 1.0)
 
@@ -262,7 +269,9 @@ def solve_one(inst, model_dict=None, time_limit=None, device='cpu', seed=42,
 
     result = {
         'instance': os.path.basename(inst),
-        'learned_component': learned_component if model_dict else 'default',
+        'learned_component': (
+            solver_label or (learned_component if model_dict else 'default')),
+        'node_selection': node_selection,
         'status': m.getStatus(),
         'solved': m.getStatus() == 'optimal',
         'total_time': total_time,
@@ -286,6 +295,7 @@ def solve_one(inst, model_dict=None, time_limit=None, device='cpu', seed=42,
                                   max(1, node_timer.total_calls) * 1000)
         result['node_model_calls'] = node_timer.model_calls
         result['node_trivial_calls'] = node_timer.trivial_calls
+        result['node_skipped_calls'] = node_timer.skipped_calls
     if branch_timer:
         result['branch_inference_time'] = branch_timer.total_inference_time
         result['branch_calls'] = branch_timer.total_calls
@@ -294,6 +304,7 @@ def solve_one(inst, model_dict=None, time_limit=None, device='cpu', seed=42,
         result['branch_model_calls'] = branch_timer.model_calls
         result['branch_trivial_calls'] = branch_timer.trivial_calls
         result['branch_fallback_calls'] = branch_timer.fallback_calls
+        result['branch_skipped_calls'] = branch_timer.skipped_calls
         result['branch_mean_confidence'] = (
             branch_timer.confidence_sum / max(1, branch_timer.model_calls))
     result['total_inference_time'] = sum(
@@ -359,6 +370,36 @@ def paired_time_ratio_ci(default_results, learned_results,
     }
 
 
+def paired_gap_ratio_ci(default_results, learned_results,
+                        n_resamples=10000, seed=0):
+    """Bootstrap paired learned/default gap ratios for jointly unsolved runs."""
+    paired_gaps = [
+        (default['gap'], learned['gap'])
+        for default, learned in zip(default_results, learned_results)
+        if (not default['solved'] and not learned['solved'] and
+            np.isfinite(default['gap']) and np.isfinite(learned['gap']) and
+            default['gap'] > 0.0 and learned['gap'] > 0.0)
+    ]
+    if not paired_gaps:
+        return None
+
+    log_ratios = np.log([
+        learned_gap / default_gap
+        for default_gap, learned_gap in paired_gaps
+    ])
+    ratio = float(np.exp(np.mean(log_ratios)))
+    rng = np.random.default_rng(seed)
+    indices = rng.integers(
+        0, len(log_ratios), size=(n_resamples, len(log_ratios)))
+    bootstrap_ratios = np.exp(np.mean(log_ratios[indices], axis=1))
+    low, high = np.percentile(bootstrap_ratios, [2.5, 97.5])
+    return {
+        'n_pairs': len(paired_gaps),
+        'geometric_mean_ratio': ratio,
+        'ci95': [float(low), float(high)],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--problem', required=True,
@@ -376,7 +417,9 @@ def main():
     parser.add_argument('--time-limit', type=float, default=None,
                         help='Time limit per instance (seconds). None = unlimited.')
     parser.add_argument('--skip-rate', type=int, default=0,
-                        help='Call learned model every K steps (0=always)')
+                        help='Call learned node model every K steps (0=always)')
+    parser.add_argument('--branch-skip-rate', type=int, default=0,
+                        help='Call learned branch model every K steps (0=always)')
     parser.add_argument('--max-candidates', type=int, default=200,
                         help='Max open nodes to consider')
     parser.add_argument('--learned-component', default='joint',
@@ -394,6 +437,10 @@ def main():
                         choices=['default', 'mostinf', 'pscost', 'relpscost',
                                  'fullstrong', 'vanillafullstrong'],
                         help='Native SCIP branching rule used by the baseline')
+    parser.add_argument('--candidate-node-selection', default='default',
+                        choices=['default', 'bfs', 'breadthfirst', 'dfs',
+                                 'estimate', 'hybridestim', 'restartdfs', 'uct'],
+                        help='Native node selector enabled only for the candidate')
     parser.add_argument('--no-model-warmup', action='store_true',
                         help='Include one-time framework startup in first solve')
     args = parser.parse_args()
@@ -455,6 +502,9 @@ def main():
                         device=device, seed=seed,
                         baseline_branching=args.baseline_branching)
                 else:
+                    solver_label = None
+                    if model_dict is None:
+                        solver_label = f'native_{args.candidate_node_selection}'
                     result = solve_one(
                         inst, model_dict=model_dict,
                         time_limit=args.time_limit, device=device, seed=seed,
@@ -463,7 +513,10 @@ def main():
                         learned_component=args.learned_component,
                         branch_confidence_threshold=(
                             args.branch_confidence_threshold),
-                        branch_margin_threshold=args.branch_margin_threshold)
+                        branch_margin_threshold=args.branch_margin_threshold,
+                        branch_skip_rate=args.branch_skip_rate,
+                        node_selection=args.candidate_node_selection,
+                        solver_label=solver_label)
                 result['seed'] = seed
                 result['pair_index'] = pair_index
                 result['run_position'] = position + 1
@@ -497,7 +550,12 @@ def main():
     print(f'SUMMARY: {args.problem} ({len(inst_paths)} instances × {args.n_seeds} seeds)')
     print(f'{"="*65}')
 
-    learned_name = f'TD-JEPA ({args.learned_component})'
+    if model_dict is None:
+        learned_name = f'Native SCIP ({args.candidate_node_selection})'
+    else:
+        learned_name = f'TD-JEPA ({args.learned_component})'
+        if args.candidate_node_selection != 'default':
+            learned_name += f' + {args.candidate_node_selection}'
     for name, results in [('Default SCIP', results_default),
                           (learned_name, results_learned)]:
         solved = sum(1 for r in results if r['solved'])
@@ -558,6 +616,15 @@ def main():
               f'(95% bootstrap CI [{low:.3f}, {high:.3f}], '
               f'n={time_ratio["n_pairs"]})')
 
+    gap_ratio = paired_gap_ratio_ci(results_default, results_learned)
+    if gap_ratio is not None:
+        ratio = gap_ratio['geometric_mean_ratio']
+        low, high = gap_ratio['ci95']
+        print('\n  Paired final-gap ratio (learned/default):')
+        print(f'    Geometric mean: {ratio:.3f} '
+              f'(95% bootstrap CI [{low:.3f}, {high:.3f}], '
+              f'n={gap_ratio["n_pairs"]})')
+
     # Save
     if args.output:
         output_path = args.output
@@ -576,12 +643,17 @@ def main():
                     'instance_offset': args.instance_offset,
                     'device': args.device,
                     'baseline_branching': args.baseline_branching,
+                    'candidate_node_selection': (
+                        args.candidate_node_selection),
                     'branch_confidence_threshold': (
                         args.branch_confidence_threshold),
                     'branch_margin_threshold': args.branch_margin_threshold,
+                    'branch_skip_rate': args.branch_skip_rate,
+                    'node_skip_rate': args.skip_rate,
                     'model_warmup': not args.no_model_warmup,
                 },
                 'paired_time_ratio': time_ratio,
+                'paired_gap_ratio': gap_ratio,
                 'default': results_default,
                 'learned': results_learned,
             }, f, indent=2, default=str)
