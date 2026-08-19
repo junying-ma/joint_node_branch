@@ -32,7 +32,10 @@ at runtime, so they are intentionally ignored:
 Trajectory datasets, model checkpoints, benchmark outputs, Python caches, and
 other generated files are also ignored. In particular, generated trajectories
 belong under `data/trajectories*/`, checkpoints under `trained_models/`, and
-benchmark outputs under `benchmark_results/`.
+benchmark outputs under `benchmark_results/`. The selected Set Cover and
+Independent Set checkpoints and the audited validation/final JSON files are
+explicitly tracked as release artifacts even though their parent directories
+remain ignored.
 
 ## Tests
 
@@ -72,6 +75,21 @@ python scripts/collect_trajectories_il.py \
   --max-transitions 300
 ```
 
+Collect native full-strong labels under the same default SCIP separation
+configuration used at evaluation time:
+
+```bash
+python scripts/collect_trajectories_strong.py \
+  --problem setcover \
+  --split train \
+  --out-dir data/trajectories_strong/train/setcover \
+  --time-limit 120 \
+  --max-instances 15 \
+  --max-transitions 50
+```
+
+Use `--disable-separation` only for a deliberate no-cuts ablation.
+
 ## Training
 
 Train an imitation-learning warm-start checkpoint from IL trajectories:
@@ -104,16 +122,43 @@ python scripts/train_joint_il_tdjepa.py \
 
 ## Evaluation
 
-Run a benchmark on a selected problem and split. Omit `--model` for the
-default SCIP baseline; provide it to evaluate a learned checkpoint.
+Run a benchmark on a selected problem and split. Omit `--model` for a native
+SCIP candidate; provide it to evaluate a learned checkpoint. The script always
+executes paired default/candidate solves.
+
+```bash
+python scripts/benchmark_clean.py \
+  --problem facilities \
+  --split valid \
+  --candidate-node-selection bfs \
+  --output benchmark_results/facilities_valid.json
+```
+
+The audited Set Cover configuration uses branch-only inference, alternates the
+execution order within each pair, warms up the model outside timed solves, and
+defers low-confidence decisions to SCIP:
 
 ```bash
 python scripts/benchmark_clean.py \
   --problem setcover \
-  --split valid \
-  --device cpu \
-  --output benchmark_results/setcover_valid.json
+  --split test \
+  --instance-offset 10 \
+  --max-instances 10 \
+  --n-seeds 2 \
+  --time-limit 25 \
+  --model trained_models/mixed/joint_il_tdjepa_strong_v2_cuda.pt \
+  --learned-component branch \
+  --branch-confidence-threshold 0.08 \
+  --run-order alternate \
+  --device cuda:0 \
+  --output benchmark_results/final_v3_setcover_branch_conf008_offset10_10x2.json
 ```
+
+The Independent Set release uses
+`trained_models/indset/joint_strong_v3_nocuts_cuda.pt` with
+`--learned-component branch`; Facilities uses `--candidate-node-selection bfs`
+without a model. See [`RESULTS.md`](RESULTS.md) for all frozen configurations,
+paired confidence intervals, raw output paths, and limitations.
 
 All commands should be run from the repository root so that the `src` and
 `scripts` packages resolve correctly.

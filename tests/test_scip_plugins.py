@@ -97,7 +97,6 @@ def test_nodesel_registration():
           f"nodes={model.getNNodes()}")
     model.freeProb()
 
-    return True
 
 
 def test_branchrule_registration():
@@ -134,7 +133,6 @@ def test_branchrule_registration():
           f"nodes={model.getNNodes()}")
     model.freeProb()
 
-    return True
 
 
 def test_joint_plugins():
@@ -183,7 +181,6 @@ def test_joint_plugins():
         pass
 
     model.freeProb()
-    return True
 
 
 if __name__ == '__main__':

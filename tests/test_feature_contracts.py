@@ -12,10 +12,12 @@ from src.scip_plugins.state_extractor import SCIPStateExtractor
 
 
 class FakeNode:
-    def __init__(self, number, depth, lower_bound, parent=None):
+    def __init__(self, number, depth, lower_bound, parent=None,
+                 estimate=None):
         self.number = number
         self.depth = depth
         self.lower_bound = lower_bound
+        self.estimate = lower_bound if estimate is None else estimate
         self.parent = parent
 
     def getNumber(self):
@@ -26,6 +28,9 @@ class FakeNode:
 
     def getLowerbound(self):
         return self.lower_bound
+
+    def getEstimate(self):
+        return self.estimate
 
     def getParent(self):
         return self.parent
@@ -73,8 +78,8 @@ class FakeBranchModel:
 
 def test_node_state_rows_follow_candidate_object_order():
     parent = FakeNode(4, 0, 2.0)
-    first = FakeNode(31, 3, 4.0, parent)
-    second = FakeNode(9, 2, 3.0, parent)
+    first = FakeNode(31, 3, 4.0, parent, estimate=8.0)
+    second = FakeNode(9, 2, 3.0, parent, estimate=6.0)
     candidates = [first, second]
 
     extractor = SCIPStateExtractor()
@@ -93,6 +98,34 @@ def test_node_state_rows_follow_candidate_object_order():
         state['open_node_features'][:, 0],
         [math.log1p(first.number), math.log1p(second.number)],
     )
+    assert np.allclose(
+        state['open_node_features'][:, 3],
+        [1.0, 0.0],
+    )
+    assert np.allclose(
+        state['open_node_features'][:, 2],
+        [1.0, 0.0],
+    )
+
+
+def test_node_bound_and_estimate_rankings_are_independent():
+    first = FakeNode(1, 1, 2.0, estimate=9.0)
+    second = FakeNode(2, 1, 4.0, estimate=3.0)
+    third = FakeNode(3, 1, 6.0, estimate=6.0)
+    extractor = SCIPStateExtractor()
+    extractor.extract_bipartite_state = lambda model, buffer: (
+        {'values': np.zeros((1, 5), dtype=np.float32)},
+        {'indices': np.zeros((2, 0), dtype=np.int64),
+         'values': np.zeros((0, 1), dtype=np.float32)},
+        {'values': np.zeros((1, 19), dtype=np.float32)},
+        buffer,
+    )
+
+    state = extractor.extract_node_state(
+        FakeNodeModel(), {}, [first, second, third])
+
+    assert np.allclose(state['open_node_features'][:, 2], [0.0, 0.5, 1.0])
+    assert np.allclose(state['open_node_features'][:, 3], [1.0, 0.0, 0.5])
 
 
 def test_branch_features_include_ordered_lp_dynamics():

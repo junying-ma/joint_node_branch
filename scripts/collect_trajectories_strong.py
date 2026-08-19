@@ -55,13 +55,15 @@ def branch_child_nodes(current, nodes):
 
 
 class StrongBranchingNodeSelector(scip.Nodesel):
-    """Best-bound node policy plus delayed native strong-branch labels."""
+    """Configurable native node policy plus delayed strong-branch labels."""
 
-    def __init__(self, extractor, transitions, max_transitions):
+    def __init__(self, extractor, transitions, max_transitions,
+                 node_expert='estimate'):
         super().__init__()
         self.extractor = extractor
         self.transitions = transitions
         self.max_trans = max_transitions
+        self.node_expert = node_expert
         self.khalil_buffer = {}
         self.previous_state = None
         self.calls = 0
@@ -173,13 +175,19 @@ class StrongBranchingNodeSelector(scip.Nodesel):
         if current is not None:
             self._record_previous_branch(current, nodes)
 
-        chosen = min(nodes, key=lambda node: node.getLowerbound())
+        if self.node_expert == 'bestbound':
+            chosen = min(nodes, key=lambda node: (
+                node.getLowerbound(), node.getEstimate(), -node.getDepth()))
+        else:
+            chosen = min(nodes, key=lambda node: (
+                node.getEstimate(), node.getLowerbound(), -node.getDepth()))
         if len(self.transitions) < self.max_trans:
             self._save_node_selection_state(nodes, chosen)
         return {'selnode': chosen}
 
 
-def collect_one(instance_path, time_limit, seed, max_transitions):
+def collect_one(instance_path, time_limit, seed, max_transitions,
+                disable_separation=False, node_expert='estimate'):
     extractor = SCIPStateExtractor()
     transitions = []
 
@@ -188,8 +196,9 @@ def collect_one(instance_path, time_limit, seed, max_transitions):
     model.setRealParam('limits/time', time_limit)
     model.setBoolParam('randomization/permutevars', True)
     model.setIntParam('randomization/permutationseed', seed % 2147483648)
-    model.setIntParam('separating/maxrounds', 0)
-    model.setIntParam('separating/maxroundsroot', 0)
+    if disable_separation:
+        model.setIntParam('separating/maxrounds', 0)
+        model.setIntParam('separating/maxroundsroot', 0)
     model.setIntParam('branching/relpscost/priority', -10000)
     model.setIntParam('branching/pscost/priority', -10001)
     model.setIntParam('branching/inference/priority', -10002)
@@ -209,7 +218,7 @@ def collect_one(instance_path, time_limit, seed, max_transitions):
     }
 
     selector = StrongBranchingNodeSelector(
-        extractor, transitions, max_transitions)
+        extractor, transitions, max_transitions, node_expert=node_expert)
     model.includeNodesel(selector, 'strong_ns', 'strong', 9999999, 0)
 
     t0 = time.time()
@@ -223,6 +232,7 @@ def collect_one(instance_path, time_limit, seed, max_transitions):
         'static': static_data,
         'transitions': transitions,
         'expert_branch_rule': 'native_vanillafullstrong',
+        'expert_node_rule': node_expert,
         'feature_schema_version': DYNAMIC_FEATURE_SCHEMA_VERSION,
         'branch_feature_names': BRANCH_FEATURE_NAMES,
     }
@@ -244,6 +254,11 @@ def main():
     parser.add_argument('--max-instances', type=int, default=15)
     parser.add_argument('--max-transitions', type=int, default=50)
     parser.add_argument('--n-seeds', type=int, default=1)
+    parser.add_argument('--disable-separation', action='store_true',
+                        help='Disable SCIP cuts for an explicit ablation')
+    parser.add_argument('--node-expert', default='estimate',
+                        choices=['estimate', 'bestbound'],
+                        help='Native node direction used for imitation labels')
     args = parser.parse_args()
 
     inst_dir = f'data/instances/{args.problem}/{args.split}'
@@ -265,7 +280,9 @@ def main():
         for seed_index in range(args.n_seeds):
             seed = index * args.n_seeds + seed_index + 1
             trajectory = collect_one(
-                path, args.time_limit, seed, args.max_transitions)
+                path, args.time_limit, seed, args.max_transitions,
+                disable_separation=args.disable_separation,
+                node_expert=args.node_expert)
             filename = (
                 f"traj_strong_{trajectory['instance_id'].replace('.lp', '')}_"
                 f'{seed_index}.pkl.gz'

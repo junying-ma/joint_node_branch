@@ -58,7 +58,7 @@ class LearnedNodeSelector(scip.Nodesel):
         exploration_frac : float
             Fraction of random exploration nodes.
         skip_rate : int
-            Call learned model every K steps; use best-bound otherwise.
+            Call learned model every K steps; use estimate ordering otherwise.
             0 = always call model. 5 = call every 5th step.
         max_candidates : int
             Maximum number of open nodes to even consider.
@@ -78,6 +78,9 @@ class LearnedNodeSelector(scip.Nodesel):
         self.rng = np.random.RandomState(random_seed)
         self._precomputed_static = static_embeddings
         self._call_counter = 0
+        self.model_calls = 0
+        self.trivial_calls = 0
+        self.skipped_calls = 0
 
         for key in ['static_encoder', 'node_encoder', 'F_N',
                      'node_policy', 'task_encoder']:
@@ -93,17 +96,20 @@ class LearnedNodeSelector(scip.Nodesel):
             self.state_buffer['static_n_cons'] = self._precomputed_static[1].shape[0]
         self.rng = np.random.RandomState(self.random_seed)
         self._call_counter = 0
+        self.model_calls = 0
+        self.trivial_calls = 0
+        self.skipped_calls = 0
         # Pre-computed embeddings are cached in state_buffer for _get_static_embeddings
 
     def nodeselect(self):
         """
         SCIP calls this to decide which open node to process next.
 
-        This is THE key method — it replaces SCIP's default best-bound
+        This is THE key method — it replaces SCIP's default estimate-oriented
         node selection with our learned policy.
 
         With skip_rate > 0, only calls the learned model every K steps,
-        using best-bound as a fast fallback. This dramatically reduces
+        using estimate ordering as a fast fallback. This dramatically reduces
         inference overhead.
 
         Returns
@@ -127,10 +133,15 @@ class LearnedNodeSelector(scip.Nodesel):
         if not open_nodes:
             return {}
 
-        # ── Fast path: skip learned model, use best-bound ──
+        if len(open_nodes) == 1:
+            self.trivial_calls += 1
+            return {"selnode": open_nodes[0]}
+
+        # ── Fast path: skip learned model, use SCIP's estimate direction ──
         if self.skip_rate > 0 and self._call_counter % self.skip_rate != 0:
+            self.skipped_calls += 1
             best = min(open_nodes, key=lambda n: (
-                n.getLowerbound() if hasattr(n, 'getLowerbound') else 1e20))
+                n.getEstimate(), n.getLowerbound(), -n.getDepth()))
             return {"selnode": best}
 
         # ── Limit candidate set for performance ──
@@ -205,6 +216,7 @@ class LearnedNodeSelector(scip.Nodesel):
                 greedy=(self.exploration_frac == 0.0 or
                         self.rng.rand() >= self.exploration_frac),
             )
+            self.model_calls += 1
 
         # ── Step 6: Return selected node ──
         if 0 <= selected_idx < len(candidates):
@@ -222,13 +234,15 @@ class LearnedNodeSelector(scip.Nodesel):
         -------
         int: <0 if node1 better, >0 if node2 better, 0 if equal
         """
-        # Fallback: best-bound ordering
+        # Match SCIP's estimate-oriented default between learned decisions.
         try:
-            lb1 = node1.getLowerbound() if hasattr(node1, 'getLowerbound') else 1e20
-            lb2 = node2.getLowerbound() if hasattr(node2, 'getLowerbound') else 1e20
-            if lb1 < lb2:
+            key1 = (node1.getEstimate(), node1.getLowerbound(),
+                    -node1.getDepth())
+            key2 = (node2.getEstimate(), node2.getLowerbound(),
+                    -node2.getDepth())
+            if key1 < key2:
                 return -1
-            elif lb1 > lb2:
+            elif key1 > key2:
                 return 1
             return 0
         except Exception:

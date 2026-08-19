@@ -105,7 +105,6 @@ def test_scip_integration():
     model.freeProb()
 
     print(f"\n✅ SCIP integration test passed!")
-    return True
 
 
 def test_encoder_forward_pass():
@@ -221,7 +220,6 @@ def test_encoder_forward_pass():
 
     model.freeProb()
     print(f"\n✅ Encoder forward pass test passed!")
-    return True
 
 
 def test_full_pipeline():
@@ -367,7 +365,6 @@ def test_full_pipeline():
           f"total={losses['total'].item():.4f}")
 
     print(f"\n✅ Full pipeline test passed!")
-    return True
 
 
 if __name__ == '__main__':

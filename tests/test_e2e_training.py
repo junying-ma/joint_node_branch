@@ -299,7 +299,6 @@ def test_synthetic_data_pipeline():
     print(f"   - All modules trainable")
     print(f"   - TD losses decrease")
     print(f"   - Checkpoint save/load works")
-    return True
 
 
 if __name__ == '__main__':

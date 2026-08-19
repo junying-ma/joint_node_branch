@@ -37,7 +37,10 @@ class LearnedBranchingRule(scip.Branchrule):
     def __init__(self,
                  model_dict=None,
                  device='cpu',
-                 static_embeddings=None):
+                 static_embeddings=None,
+                 confidence_threshold=0.0,
+                 margin_threshold=0.0,
+                 skip_rate=0):
         """
         Parameters
         ----------
@@ -55,6 +58,15 @@ class LearnedBranchingRule(scip.Branchrule):
         self.state_buffer = {}
         self.khalil_root_buffer = {}
         self._precomputed_static = static_embeddings
+        self.confidence_threshold = confidence_threshold
+        self.margin_threshold = margin_threshold
+        self.skip_rate = skip_rate
+        self._call_counter = 0
+        self.model_calls = 0
+        self.trivial_calls = 0
+        self.fallback_calls = 0
+        self.skipped_calls = 0
+        self.confidence_sum = 0.0
 
         # Set all models to eval mode
         for key in ['static_encoder', 'branch_encoder', 'F_B',
@@ -67,6 +79,12 @@ class LearnedBranchingRule(scip.Branchrule):
         """Called at B&B start."""
         self.state_buffer = {}
         self.khalil_root_buffer = {}
+        self._call_counter = 0
+        self.model_calls = 0
+        self.trivial_calls = 0
+        self.fallback_calls = 0
+        self.skipped_calls = 0
+        self.confidence_sum = 0.0
 
     def branchexeclp(self, allowaddcons):
         """
@@ -91,6 +109,17 @@ class LearnedBranchingRule(scip.Branchrule):
         cand_sols = cand_sols[:npriocands]
         cand_fracs = cand_fracs[:npriocands]
         if not cands:
+            return {"result": scip.SCIP_RESULT.DIDNOTRUN}
+
+        if len(cands) == 1:
+            self.trivial_calls += 1
+            self.model.branchVar(cands[0])
+            return {"result": scip.SCIP_RESULT.BRANCHED}
+
+        self._call_counter += 1
+        if (self.skip_rate > 0 and
+                self._call_counter % self.skip_rate != 0):
+            self.skipped_calls += 1
             return {"result": scip.SCIP_RESULT.DIDNOTRUN}
 
         # ── Step 2: Extract branch state S^B ──
@@ -150,12 +179,28 @@ class LearnedBranchingRule(scip.Branchrule):
                     z.expand(n_cands, -1),
                 )  # (n_cands, latent_dim)
 
-            # ── Step 5: Select variable via policy ──
-            selected_idx = policy.select_variable(
+            # ── Step 5: Score candidates and optionally defer to SCIP ──
+            scores = policy.score_variables(
                 phi_B, cand_embeds,
                 F_B_values=F_B_values,
-                z=z.squeeze(0) if z is not None else None,
-                greedy=True)  # always greedy for branching
+                z=z.squeeze(0) if z is not None else None)
+            if not torch.isfinite(scores).all():
+                self.fallback_calls += 1
+                return {"result": scip.SCIP_RESULT.DIDNOTRUN}
+
+            probabilities = torch.softmax(scores, dim=0)
+            confidence, selected = probabilities.max(dim=0)
+            top_values = probabilities.topk(min(2, n_cands)).values
+            margin = (top_values[0] - top_values[1]
+                      if n_cands > 1 else top_values[0])
+            self.model_calls += 1
+            self.confidence_sum += float(confidence.item())
+
+            if (confidence.item() < self.confidence_threshold or
+                    margin.item() < self.margin_threshold):
+                self.fallback_calls += 1
+                return {"result": scip.SCIP_RESULT.DIDNOTRUN}
+            selected_idx = int(selected.item())
 
         # ── Step 6: Execute branching ──
         if 0 <= selected_idx < len(cands):
