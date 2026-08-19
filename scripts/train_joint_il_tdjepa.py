@@ -38,7 +38,7 @@ from src.scip_plugins.dynamic_features import (
 from src.training.td_jepa_loss import AlternatingTDJEPALoss
 
 
-def load_il_checkpoint(path, device):
+def load_il_checkpoint(path, device, policy_mode='direct'):
     ckpt = torch.load(path, map_location=device, weights_only=False)
     schema_version = ckpt.get('feature_schema_version', 1)
     if schema_version != DYNAMIC_FEATURE_SCHEMA_VERSION:
@@ -60,10 +60,13 @@ def load_il_checkpoint(path, device):
         'F_N': NodePredictor(a['emb_size'], a['latent_dim'], a['z_dim']),
         'F_B': BranchPredictor(a['emb_size'], a['latent_dim'], a['z_dim']),
     }
-    models['node_policy'] = NodePolicy(a['emb_size'], a['latent_dim'],
-                                        a['z_dim'], use_successor_feature=False)
-    models['branch_policy'] = BranchPolicy(a['emb_size'], a['latent_dim'],
-                                            a['z_dim'], use_successor_feature=False)
+    use_successor_feature = policy_mode == 'successor_feature'
+    models['node_policy'] = NodePolicy(
+        a['emb_size'], a['latent_dim'], a['z_dim'],
+        use_successor_feature=use_successor_feature)
+    models['branch_policy'] = BranchPolicy(
+        a['emb_size'], a['latent_dim'], a['z_dim'],
+        use_successor_feature=use_successor_feature)
     for k, m in models.items():
         m.load_state_dict(ckpt['models'][k])
         m.to(device)
@@ -147,14 +150,10 @@ class TDJEPATrainer:
                                batch['n_open'].cumsum(0)[:-1]])
             c_cum = torch.cat([torch.zeros(1, dtype=torch.long, device=self.device),
                                batch['n_cands'].cumsum(0)[:-1]])
-            n_selected = torch.stack([
-                n_emb[n_cum[i] + batch['expert_node_idx'][i]]
-                for i in range(B)
-            ])
-            c_selected = torch.stack([
-                c_emb[c_cum[i] + batch['selected_variable'][i]]
-                for i in range(B)
-            ])
+            n_selected_idx = n_cum + batch['expert_node_idx']
+            c_selected_idx = c_cum + batch['selected_variable']
+            n_selected = n_emb[n_selected_idx]
+            c_selected = c_emb[c_selected_idx]
 
             # Encode the actual post-branch node frontier for the branch TD
             # target.  The next node action is the best-bound index in that
@@ -176,9 +175,28 @@ class TDJEPATrainer:
                 for i in range(B)
             ])
 
-            # F_N and F_B predictions
-            F_N_pred = self.models['F_N'](phi_N, n_selected, z)
-            F_B_pred = self.models['F_B'](phi_B, c_selected, z)
+            # F_N and F_B predictions.  Successor-feature policy mode scores
+            # every available action, so the deployed policy is trained on
+            # the same cross-phase predictors optimized by the TD objective.
+            use_sf = self.models['node_policy'].use_successor_feature
+            F_N_all = None
+            F_B_all = None
+            if use_sf:
+                phi_N_all = torch.repeat_interleave(
+                    phi_N, batch['n_open'], dim=0)
+                phi_B_all = torch.repeat_interleave(
+                    phi_B, batch['n_cands'], dim=0)
+                z_N_all = torch.repeat_interleave(
+                    z, batch['n_open'], dim=0)
+                z_B_all = torch.repeat_interleave(
+                    z, batch['n_cands'], dim=0)
+                F_N_all = self.models['F_N'](phi_N_all, n_emb, z_N_all)
+                F_B_all = self.models['F_B'](phi_B_all, c_emb, z_B_all)
+                F_N_pred = F_N_all[n_selected_idx]
+                F_B_pred = F_B_all[c_selected_idx]
+            else:
+                F_N_pred = self.models['F_N'](phi_N, n_selected, z)
+                F_B_pred = self.models['F_B'](phi_B, c_selected, z)
 
             # Target predictions (EMA)
             with torch.no_grad():
@@ -196,9 +214,11 @@ class TDJEPATrainer:
             # shared encoders.  This also makes policy parameter updates in the
             # joint stage explicit and testable.
             node_log_probs = self.models['node_policy'](
-                phi_N, n_emb, batch['n_open'].tolist())
+                phi_N, n_emb, batch['n_open'].tolist(),
+                F_N_values=F_N_all, z=z if use_sf else None)
             branch_log_probs = self.models['branch_policy'](
-                phi_B, c_emb, batch['n_cands'].tolist())
+                phi_B, c_emb, batch['n_cands'].tolist(),
+                F_B_values=F_B_all, z=z if use_sf else None)
             il_node = F.nll_loss(
                 node_log_probs, batch['expert_node_idx'])
             il_branch = F.nll_loss(
@@ -248,6 +268,9 @@ def main():
     parser.add_argument('--il-weight', type=float, default=1.0)
     parser.add_argument('--cost-lambda', type=float, default=0.01)
     parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--policy-mode', default='direct',
+                        choices=['direct', 'successor_feature'],
+                        help='Policy scoring used during joint training/deployment')
     args = parser.parse_args()
 
     device = args.device
@@ -256,7 +279,8 @@ def main():
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(args.seed)
     print(f"Loading IL checkpoint: {args.il_checkpoint}")
-    models = load_il_checkpoint(args.il_checkpoint, device)
+    models = load_il_checkpoint(
+        args.il_checkpoint, device, policy_mode=args.policy_mode)
 
     # Load trajectory data
     from scripts.train_il_warmstart import (
@@ -350,7 +374,7 @@ def main():
         'models': {k: v.state_dict() for k, v in models.items()},
         'il_checkpoint': args.il_checkpoint,
         'stage': 'joint_il_tdjepa',
-        'policy_mode': 'direct',
+        'policy_mode': args.policy_mode,
         'feature_schema_version': DYNAMIC_FEATURE_SCHEMA_VERSION,
         'branch_feature_names': BRANCH_FEATURE_NAMES,
         'n_train_samples': len(dataset),

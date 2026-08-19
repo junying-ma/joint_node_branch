@@ -32,7 +32,9 @@ at runtime, so they are intentionally ignored:
 Trajectory datasets, model checkpoints, benchmark outputs, Python caches, and
 other generated files are also ignored. In particular, generated trajectories
 belong under `data/trajectories*/`, checkpoints under `trained_models/`, and
-benchmark outputs under `benchmark_results/`.
+benchmark outputs under `benchmark_results/`. The audited Set Cover checkpoint
+and its validation/final result JSON files are explicitly tracked as release
+artifacts even though their parent directories remain ignored.
 
 ## Tests
 
@@ -71,6 +73,21 @@ python scripts/collect_trajectories_il.py \
   --max-instances 15 \
   --max-transitions 300
 ```
+
+Collect native full-strong labels under the same default SCIP separation
+configuration used at evaluation time:
+
+```bash
+python scripts/collect_trajectories_strong.py \
+  --problem setcover \
+  --split train \
+  --out-dir data/trajectories_strong/train/setcover \
+  --time-limit 120 \
+  --max-instances 15 \
+  --max-transitions 50
+```
+
+Use `--disable-separation` only for a deliberate no-cuts ablation.
 
 ## Training
 
@@ -114,6 +131,30 @@ python scripts/benchmark_clean.py \
   --device cpu \
   --output benchmark_results/setcover_valid.json
 ```
+
+The audited Set Cover configuration uses branch-only inference, alternates the
+execution order within each pair, warms up the model outside timed solves, and
+defers low-confidence decisions to SCIP:
+
+```bash
+python scripts/benchmark_clean.py \
+  --problem setcover \
+  --split test \
+  --instance-offset 10 \
+  --max-instances 10 \
+  --n-seeds 2 \
+  --time-limit 25 \
+  --model trained_models/mixed/joint_il_tdjepa_strong_v2_cuda.pt \
+  --learned-component branch \
+  --branch-confidence-threshold 0.08 \
+  --run-order alternate \
+  --device cuda:0 \
+  --output benchmark_results/final_holdout_v2_setcover_direct_conf008_10x2.json
+```
+
+This evaluates the ten test instances after the offset, for 20 paired
+comparisons. See [`RESULTS.md`](RESULTS.md) for the audited protocol,
+results, limitations, and the validation-only threshold selection.
 
 All commands should be run from the repository root so that the `src` and
 `scripts` packages resolve correctly.

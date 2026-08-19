@@ -78,6 +78,8 @@ class LearnedNodeSelector(scip.Nodesel):
         self.rng = np.random.RandomState(random_seed)
         self._precomputed_static = static_embeddings
         self._call_counter = 0
+        self.model_calls = 0
+        self.trivial_calls = 0
 
         for key in ['static_encoder', 'node_encoder', 'F_N',
                      'node_policy', 'task_encoder']:
@@ -93,6 +95,8 @@ class LearnedNodeSelector(scip.Nodesel):
             self.state_buffer['static_n_cons'] = self._precomputed_static[1].shape[0]
         self.rng = np.random.RandomState(self.random_seed)
         self._call_counter = 0
+        self.model_calls = 0
+        self.trivial_calls = 0
         # Pre-computed embeddings are cached in state_buffer for _get_static_embeddings
 
     def nodeselect(self):
@@ -126,6 +130,10 @@ class LearnedNodeSelector(scip.Nodesel):
 
         if not open_nodes:
             return {}
+
+        if len(open_nodes) == 1:
+            self.trivial_calls += 1
+            return {"selnode": open_nodes[0]}
 
         # ── Fast path: skip learned model, use best-bound ──
         if self.skip_rate > 0 and self._call_counter % self.skip_rate != 0:
@@ -205,6 +213,7 @@ class LearnedNodeSelector(scip.Nodesel):
                 greedy=(self.exploration_frac == 0.0 or
                         self.rng.rand() >= self.exploration_frac),
             )
+            self.model_calls += 1
 
         # ── Step 6: Return selected node ──
         if 0 <= selected_idx < len(candidates):

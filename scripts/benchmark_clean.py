@@ -153,9 +153,64 @@ def precompute_static(inst, model_dict, device='cpu'):
     return (var_emb, cons_emb)
 
 
+def warmup_models(model_dict, device):
+    """Run one tiny forward pass so framework startup is outside timings."""
+    static_encoder = model_dict['static_encoder']
+    cons_nfeats = static_encoder.cons_nfeats
+    edge_nfeats = static_encoder.edge_nfeats
+    var_nfeats = static_encoder.var_nfeats
+    with torch.no_grad():
+        cons = torch.zeros(2, cons_nfeats, device=device)
+        edge_idx = torch.tensor([[0, 1], [0, 1]], device=device)
+        edge_values = torch.ones(2, edge_nfeats, device=device)
+        variables = torch.zeros(2, var_nfeats, device=device)
+        var_emb, cons_emb = static_encoder(
+            cons, edge_idx, edge_values, variables, 2, 2)
+
+        open_nodes = torch.zeros(2, 5, device=device)
+        global_features = torch.zeros(1, 8, device=device)
+        phi_n = model_dict['node_encoder'](
+            var_emb, cons_emb,
+            torch.tensor([2], device=device),
+            torch.tensor([2], device=device),
+            open_nodes, torch.tensor([2], device=device), global_features)
+        node_emb = model_dict['node_encoder'].get_open_node_embeddings(open_nodes)
+        z = model_dict['task_encoder'].encode_z(
+            torch.zeros(1, 8, device=device))
+        if model_dict['node_policy'].use_successor_feature:
+            node_values = model_dict['F_N'](
+                phi_n.expand(2, -1), node_emb, z.expand(2, -1))
+            model_dict['node_policy'](
+                phi_n, node_emb, [2], F_N_values=node_values, z=z)
+        else:
+            model_dict['node_policy'](phi_n, node_emb, [2])
+
+        candidate_indices = torch.tensor([0, 1], device=device)
+        candidate_features = torch.zeros(2, 10, device=device)
+        phi_b = model_dict['branch_encoder'](
+            var_emb, torch.tensor([2], device=device), candidate_indices,
+            candidate_features, torch.tensor([2], device=device),
+            torch.zeros(1, 4, device=device),
+            torch.zeros(1, 3, device=device))
+        candidate_emb = model_dict['branch_encoder'].get_candidate_embeddings(
+            var_emb, candidate_indices, candidate_features)
+        if model_dict['branch_policy'].use_successor_feature:
+            branch_values = model_dict['F_B'](
+                phi_b.expand(2, -1), candidate_emb, z.expand(2, -1))
+            model_dict['branch_policy'](
+                phi_b, candidate_emb, [2],
+                F_B_values=branch_values, z=z)
+        else:
+            model_dict['branch_policy'](phi_b, candidate_emb, [2])
+
+    if str(device).startswith('cuda'):
+        torch.cuda.synchronize()
+
+
 def solve_one(inst, model_dict=None, time_limit=None, device='cpu', seed=42,
               skip_rate=0, max_candidates=200,
-              learned_component='joint'):
+              learned_component='joint', branch_confidence_threshold=0.0,
+              branch_margin_threshold=0.0, baseline_branching='default'):
     """Solve one instance, return detailed metrics."""
     wall_start = time.time()
     static_emb = None
@@ -179,6 +234,10 @@ def solve_one(inst, model_dict=None, time_limit=None, device='cpu', seed=42,
     m.setBoolParam('randomization/permutevars', True)
     m.setIntParam('randomization/permutationseed', seed)
 
+    if model_dict is None and baseline_branching != 'default':
+        m.setIntParam(
+            f'branching/{baseline_branching}/priority', 9999999)
+
     if model_dict:
         if learned_component in ('node', 'joint'):
             node_timer = TimedNodeSelector(
@@ -190,7 +249,9 @@ def solve_one(inst, model_dict=None, time_limit=None, device='cpu', seed=42,
         if learned_component in ('branch', 'joint'):
             branch_timer = TimedBranchRule(
                 model_dict=model_dict, device=device,
-                static_embeddings=static_emb)
+                static_embeddings=static_emb,
+                confidence_threshold=branch_confidence_threshold,
+                margin_threshold=branch_margin_threshold)
             m.includeBranchrule(
                 branch_timer, 't_br', 'timed', 9999999, -1, 1.0)
 
@@ -223,11 +284,18 @@ def solve_one(inst, model_dict=None, time_limit=None, device='cpu', seed=42,
         result['node_calls'] = node_timer.total_calls
         result['node_avg_ms'] = (node_timer.total_inference_time /
                                   max(1, node_timer.total_calls) * 1000)
+        result['node_model_calls'] = node_timer.model_calls
+        result['node_trivial_calls'] = node_timer.trivial_calls
     if branch_timer:
         result['branch_inference_time'] = branch_timer.total_inference_time
         result['branch_calls'] = branch_timer.total_calls
         result['branch_avg_ms'] = (branch_timer.total_inference_time /
                                     max(1, branch_timer.total_calls) * 1000)
+        result['branch_model_calls'] = branch_timer.model_calls
+        result['branch_trivial_calls'] = branch_timer.trivial_calls
+        result['branch_fallback_calls'] = branch_timer.fallback_calls
+        result['branch_mean_confidence'] = (
+            branch_timer.confidence_sum / max(1, branch_timer.model_calls))
     result['total_inference_time'] = sum(
         timer.total_inference_time
         for timer in (node_timer, branch_timer)
@@ -240,6 +308,57 @@ def solve_one(inst, model_dict=None, time_limit=None, device='cpu', seed=42,
     return result
 
 
+def pair_run_order(mode, pair_index):
+    """Return a counterbalanced execution order for one paired comparison."""
+    if mode == 'default-first':
+        return ('default', 'learned')
+    if mode == 'learned-first':
+        return ('learned', 'default')
+    if pair_index % 2 == 0:
+        return ('default', 'learned')
+    return ('learned', 'default')
+
+
+def paired_outcome(default, learned, tolerance=1e-9):
+    """Compare a paired solve using solve status, then time or final gap."""
+    if default['solved'] != learned['solved']:
+        return 'learned' if learned['solved'] else 'default'
+
+    metric = 'total_time' if default['solved'] else 'gap'
+    delta = learned[metric] - default[metric]
+    if abs(delta) <= tolerance:
+        return 'tie'
+    return 'learned' if delta < 0 else 'default'
+
+
+def paired_time_ratio_ci(default_results, learned_results,
+                         n_resamples=10000, seed=0):
+    """Bootstrap the paired geometric-mean learned/default time ratio."""
+    paired_times = [
+        (default['total_time'], learned['total_time'])
+        for default, learned in zip(default_results, learned_results)
+        if default['solved'] and learned['solved']
+    ]
+    if not paired_times:
+        return None
+
+    log_ratios = np.log([
+        learned_time / default_time
+        for default_time, learned_time in paired_times
+    ])
+    ratio = float(np.exp(np.mean(log_ratios)))
+    rng = np.random.default_rng(seed)
+    indices = rng.integers(
+        0, len(log_ratios), size=(n_resamples, len(log_ratios)))
+    bootstrap_ratios = np.exp(np.mean(log_ratios[indices], axis=1))
+    low, high = np.percentile(bootstrap_ratios, [2.5, 97.5])
+    return {
+        'n_pairs': len(paired_times),
+        'geometric_mean_ratio': ratio,
+        'ci95': [float(low), float(high)],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--problem', required=True,
@@ -250,6 +369,8 @@ def main():
                         help='Path to model checkpoint (omit for default SCIP only)')
     parser.add_argument('--n-seeds', type=int, default=3)
     parser.add_argument('--max-instances', type=int, default=10)
+    parser.add_argument('--instance-offset', type=int, default=0,
+                        help='Skip this many sorted instances before evaluation')
     parser.add_argument('--device', type=str, default='cpu')
     parser.add_argument('--output', type=str, default=None)
     parser.add_argument('--time-limit', type=float, default=None,
@@ -261,6 +382,20 @@ def main():
     parser.add_argument('--learned-component', default='joint',
                         choices=['node', 'branch', 'joint'],
                         help='Run a node-only, branch-only, or joint ablation')
+    parser.add_argument('--run-order', default='alternate',
+                        choices=['alternate', 'default-first', 'learned-first'],
+                        help='Counterbalance paired solver execution order')
+    parser.add_argument('--branch-confidence-threshold', type=float,
+                        default=0.0,
+                        help='Use SCIP branching below this policy confidence')
+    parser.add_argument('--branch-margin-threshold', type=float, default=0.0,
+                        help='Use SCIP branching below this top-1/top-2 margin')
+    parser.add_argument('--baseline-branching', default='default',
+                        choices=['default', 'mostinf', 'pscost', 'relpscost',
+                                 'fullstrong', 'vanillafullstrong'],
+                        help='Native SCIP branching rule used by the baseline')
+    parser.add_argument('--no-model-warmup', action='store_true',
+                        help='Include one-time framework startup in first solve')
     args = parser.parse_args()
 
     device = args.device
@@ -275,6 +410,9 @@ def main():
         print(f'Loading model: {model_path}')
         model_dict = load_models(model_path, device)
         print(f'  emb_size={model_dict["static_encoder"].emb_size}')
+        if not args.no_model_warmup:
+            warmup_models(model_dict, device)
+            print('  model warmup complete')
 
     # Find instances
     # Resolve relative to project root
@@ -287,7 +425,7 @@ def main():
     inst_paths = sorted([
         os.path.join(inst_dir, f) for f in os.listdir(inst_dir)
         if f.endswith('.lp')
-    ])[:args.max_instances]
+    ])[args.instance_offset:args.instance_offset + args.max_instances]
 
     if not inst_paths:
         print(f'No instances found in {inst_dir}')
@@ -303,25 +441,39 @@ def main():
 
     results_default = []
     results_learned = []
+    pair_index = 0
 
     for i, inst in enumerate(inst_paths):
         for s in range(args.n_seeds):
             seed = (1000 + i * 100 + s) % 2147483648
+            order = pair_run_order(args.run_order, pair_index)
+            pair_results = {}
+            for position, solver_name in enumerate(order):
+                if solver_name == 'default':
+                    result = solve_one(
+                        inst, model_dict=None, time_limit=args.time_limit,
+                        device=device, seed=seed,
+                        baseline_branching=args.baseline_branching)
+                else:
+                    result = solve_one(
+                        inst, model_dict=model_dict,
+                        time_limit=args.time_limit, device=device, seed=seed,
+                        skip_rate=args.skip_rate,
+                        max_candidates=args.max_candidates,
+                        learned_component=args.learned_component,
+                        branch_confidence_threshold=(
+                            args.branch_confidence_threshold),
+                        branch_margin_threshold=args.branch_margin_threshold)
+                result['seed'] = seed
+                result['pair_index'] = pair_index
+                result['run_position'] = position + 1
+                pair_results[solver_name] = result
 
-            # Default
-            r_def = solve_one(inst, model_dict=None, time_limit=args.time_limit,
-                               device=device, seed=seed)
-            r_def['seed'] = seed
+            r_def = pair_results['default']
+            r_learn = pair_results['learned']
             results_default.append(r_def)
-
-            # Learned
-            r_learn = solve_one(inst, model_dict=model_dict, time_limit=args.time_limit,
-                                 device=device, seed=seed,
-                                 skip_rate=args.skip_rate,
-                                 max_candidates=args.max_candidates,
-                                 learned_component=args.learned_component)
-            r_learn['seed'] = seed
             results_learned.append(r_learn)
+            pair_index += 1
 
             # Print per-instance
             d = r_def
@@ -334,6 +486,7 @@ def main():
 
             status = '✓' if l['solved'] else '✗'
             print(f'  [{i+1}/{len(inst_paths)} s={s}] {status} '
+                  f'order={order[0][0].upper()}→{order[1][0].upper()} | '
                   f'default: {d["nodes"]:4d}n {d["total_time"]:5.1f}s | '
                   f'learned: {l["nodes"]:4d}n {l["total_time"]:5.1f}s '
                   f'(inf={inf_ms:.0f}ms) | '
@@ -352,11 +505,15 @@ def main():
         nodes = [r['nodes'] for r in results]
         lp = [r['lp_iterations'] for r in results]
         inf_times = [r.get('total_inference_time', 0) for r in results]
+        gaps = [r['gap'] for r in results]
+        shifted_gmean = np.exp(np.mean(np.log1p(times))) - 1.0
 
         print(f'\n  {name}:')
         print(f'    Solved: {solved}/{len(results)}')
         print(f'    Time:   {np.mean(times):.1f}s (±{np.std(times):.1f}) '
               f'[min={np.min(times):.1f}, max={np.max(times):.1f}]')
+        print(f'    Time shifted-gmean: {shifted_gmean:.2f}s')
+        print(f'    Final gap: {np.mean(gaps):.4f} (±{np.std(gaps):.4f})')
         print(f'    Nodes:  {np.mean(nodes):.0f} (±{np.std(nodes):.0f}) '
               f'[min={np.min(nodes)}, max={np.max(nodes)}]')
         print(f'    LP:     {np.mean(lp):.0f} (±{np.std(lp):.0f})')
@@ -383,6 +540,24 @@ def main():
         dtime = (lt_avg - dt_avg) / max(0.1, dt_avg) * 100
         print(f'  {iname:<20s} {d_avg:8.1f} {l_avg:8.1f} {dn:7.0f}% {dtime:7.0f}%')
 
+    outcomes = [
+        paired_outcome(default, learned)
+        for default, learned in zip(results_default, results_learned)
+    ]
+    print('\n  Paired outcome (status, then solved time or timeout gap):')
+    print(f'    Learned wins: {outcomes.count("learned")}/{len(outcomes)}')
+    print(f'    Default wins: {outcomes.count("default")}/{len(outcomes)}')
+    print(f'    Ties:         {outcomes.count("tie")}/{len(outcomes)}')
+
+    time_ratio = paired_time_ratio_ci(results_default, results_learned)
+    if time_ratio is not None:
+        ratio = time_ratio['geometric_mean_ratio']
+        low, high = time_ratio['ci95']
+        print('\n  Paired solve-time ratio (learned/default):')
+        print(f'    Geometric mean: {ratio:.3f} '
+              f'(95% bootstrap CI [{low:.3f}, {high:.3f}], '
+              f'n={time_ratio["n_pairs"]})')
+
     # Save
     if args.output:
         output_path = args.output
@@ -392,6 +567,21 @@ def main():
         with open(output_path, 'w') as f:
             json.dump({
                 'learned_component': args.learned_component,
+                'protocol': {
+                    'run_order': args.run_order,
+                    'time_limit': args.time_limit,
+                    'n_seeds': args.n_seeds,
+                    'max_instances': args.max_instances,
+                    'n_instances': len(inst_paths),
+                    'instance_offset': args.instance_offset,
+                    'device': args.device,
+                    'baseline_branching': args.baseline_branching,
+                    'branch_confidence_threshold': (
+                        args.branch_confidence_threshold),
+                    'branch_margin_threshold': args.branch_margin_threshold,
+                    'model_warmup': not args.no_model_warmup,
+                },
+                'paired_time_ratio': time_ratio,
                 'default': results_default,
                 'learned': results_learned,
             }, f, indent=2, default=str)

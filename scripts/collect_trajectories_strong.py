@@ -179,7 +179,8 @@ class StrongBranchingNodeSelector(scip.Nodesel):
         return {'selnode': chosen}
 
 
-def collect_one(instance_path, time_limit, seed, max_transitions):
+def collect_one(instance_path, time_limit, seed, max_transitions,
+                disable_separation=False):
     extractor = SCIPStateExtractor()
     transitions = []
 
@@ -188,8 +189,9 @@ def collect_one(instance_path, time_limit, seed, max_transitions):
     model.setRealParam('limits/time', time_limit)
     model.setBoolParam('randomization/permutevars', True)
     model.setIntParam('randomization/permutationseed', seed % 2147483648)
-    model.setIntParam('separating/maxrounds', 0)
-    model.setIntParam('separating/maxroundsroot', 0)
+    if disable_separation:
+        model.setIntParam('separating/maxrounds', 0)
+        model.setIntParam('separating/maxroundsroot', 0)
     model.setIntParam('branching/relpscost/priority', -10000)
     model.setIntParam('branching/pscost/priority', -10001)
     model.setIntParam('branching/inference/priority', -10002)
@@ -244,6 +246,8 @@ def main():
     parser.add_argument('--max-instances', type=int, default=15)
     parser.add_argument('--max-transitions', type=int, default=50)
     parser.add_argument('--n-seeds', type=int, default=1)
+    parser.add_argument('--disable-separation', action='store_true',
+                        help='Disable SCIP cuts for an explicit ablation')
     args = parser.parse_args()
 
     inst_dir = f'data/instances/{args.problem}/{args.split}'
@@ -265,7 +269,8 @@ def main():
         for seed_index in range(args.n_seeds):
             seed = index * args.n_seeds + seed_index + 1
             trajectory = collect_one(
-                path, args.time_limit, seed, args.max_transitions)
+                path, args.time_limit, seed, args.max_transitions,
+                disable_separation=args.disable_separation)
             filename = (
                 f"traj_strong_{trajectory['instance_id'].replace('.lp', '')}_"
                 f'{seed_index}.pkl.gz'

@@ -144,10 +144,8 @@ class BranchPolicy(nn.Module):
             return -1
 
         with torch.no_grad():
-            if self.use_successor_feature and F_B_values is not None and z is not None:
-                scores = self.score_variables_sf(F_B_values, z)
-            else:
-                scores = self.score_variables_direct(phi_B, var_embeddings)
+            scores = self.score_variables(
+                phi_B, var_embeddings, F_B_values=F_B_values, z=z)
 
             if torch.isnan(scores).any() or torch.isinf(scores).any():
                 return torch.randint(0, n_cands, (1,)).item()
@@ -158,6 +156,12 @@ class BranchPolicy(nn.Module):
                 if torch.isnan(probs).any():
                     return torch.randint(0, n_cands, (1,)).item()
                 return torch.multinomial(probs, 1).item()
+
+    def score_variables(self, phi_B, var_embeddings, F_B_values=None, z=None):
+        """Return unnormalized candidate scores for deployment decisions."""
+        if self.use_successor_feature and F_B_values is not None and z is not None:
+            return self.score_variables_sf(F_B_values, z)
+        return self.score_variables_direct(phi_B, var_embeddings)
 
 
 class ImitationBranchingLoss(nn.Module):
